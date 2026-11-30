@@ -1,4 +1,4 @@
-from unittest.mock import Mock, mock_open, patch
+from unittest.mock import MagicMock, Mock, mock_open, patch
 
 import psycopg
 import pytest
@@ -35,6 +35,7 @@ def mock_connection():
     conn = Mock()
     conn.closed = False
     conn.read_only = False
+    conn.pipeline.return_value = MagicMock()
     return conn
 
 
@@ -176,6 +177,58 @@ def test_inspect_query_success(postgres_tools, mock_connection, mock_cursor):
     # Verify result contains query plan
     assert "Seq Scan on employees" in result
     assert "Filter: (salary > 10000)" in result
+
+
+def test_run_query_uses_pipeline_to_reject_multiple_statements(postgres_tools, mock_connection, mock_cursor):
+    """Model-written SQL must go through the extended protocol, which accepts a single statement.
+
+    With the simple query protocol "COMMIT; <write>" ends the read-only transaction and runs the write.
+    """
+    executed_in_pipeline = []
+    pipeline = mock_connection.pipeline.return_value
+    pipeline.__enter__.side_effect = lambda: executed_in_pipeline.append("enter")
+    mock_cursor.execute.side_effect = lambda *args: executed_in_pipeline.append("execute")
+    pipeline.__exit__.side_effect = lambda *args: executed_in_pipeline.append("exit")
+
+    postgres_tools.run_query("COMMIT; DELETE FROM employees")
+
+    assert executed_in_pipeline == ["enter", "execute", "exit"]
+    mock_cursor.execute.assert_called_once_with("COMMIT; DELETE FROM employees", None)
+
+
+def test_inspect_query_uses_pipeline(postgres_tools, mock_connection, mock_cursor):
+    """inspect_query also runs model-written SQL, so it must use the extended protocol too."""
+    postgres_tools.inspect_query("SELECT 1; COMMIT; DELETE FROM employees")
+
+    mock_connection.pipeline.assert_called_once()
+
+
+def test_run_query_rejects_multiple_statements_error(postgres_tools, mock_connection, mock_cursor):
+    """The server error for a multi-statement query is returned to the model and the transaction is rolled back."""
+    mock_connection.pipeline.return_value.__exit__.side_effect = psycopg.errors.SyntaxError(
+        "cannot insert multiple commands into a prepared statement"
+    )
+
+    result = postgres_tools.run_query("COMMIT; DELETE FROM employees")
+
+    assert "cannot insert multiple commands into a prepared statement" in result
+    mock_connection.rollback.assert_called_once()
+
+
+def test_run_query_fails_closed_without_pipeline_support(postgres_tools, mock_connection, mock_cursor):
+    """Without pipeline support the query is not sent with the simple query protocol."""
+    with patch("psycopg.Pipeline.is_supported", return_value=False):
+        result = postgres_tools.run_query("COMMIT; DELETE FROM employees")
+
+    assert result.startswith("Error executing query")
+    mock_cursor.execute.assert_not_called()
+
+
+def test_parameterized_queries_do_not_use_pipeline(postgres_tools, mock_connection, mock_cursor):
+    """Internal parameterized queries already use the extended protocol and run as before."""
+    postgres_tools.show_tables()
+
+    mock_connection.pipeline.assert_not_called()
 
 
 def test_database_error_handling(postgres_tools, mock_connection, mock_cursor):

@@ -119,12 +119,28 @@ class PostgresTools(Toolkit):
         if self.is_connected:
             self.close()
 
-    def _execute_query(self, query: str, params: Optional[tuple] = None) -> str:
+    def _execute_query(self, query: str, params: Optional[tuple] = None, single_statement: bool = False) -> str:
+        """
+        Args:
+            query: The SQL to run.
+            params: Query parameters.
+            single_statement: Reject SQL that contains more than one statement. Use it for SQL written by the model.
+                Without parameters psycopg sends the query with the simple query protocol, which runs every
+                statement in the string, so "COMMIT; <write>" ends the read-only transaction and runs the write
+                in a new transaction that is not read-only. Pipeline mode always uses the extended protocol,
+                where the server accepts exactly one statement.
+        """
+        if single_statement and not psycopg.Pipeline.is_supported():
+            return "Error executing query: running SQL safely requires psycopg with libpq 14 or newer."
         try:
             connection = self._ensure_connection()
             with connection.cursor() as cursor:
                 log_debug("Running PostgreSQL query")
-                cursor.execute(query, params)
+                if single_statement:
+                    with connection.pipeline():
+                        cursor.execute(query, params)
+                else:
+                    cursor.execute(query, params)
 
                 if cursor.description is None:
                     return cursor.statusmessage or "Query executed successfully with no output."
@@ -251,7 +267,7 @@ class PostgresTools(Toolkit):
         :param query: The SQL query to inspect.
         :return: The query's execution plan.
         """
-        return self._execute_query(f"EXPLAIN {query}")
+        return self._execute_query(f"EXPLAIN {query}", single_statement=True)
 
     def export_table_to_path(self, table: str, path: str) -> str:
         """
@@ -294,4 +310,4 @@ class PostgresTools(Toolkit):
         :param query: The SQL query to run.
         :return: The query result as a formatted string.
         """
-        return self._execute_query(query)
+        return self._execute_query(query, single_statement=True)
